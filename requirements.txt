@@ -1,0 +1,7 @@
+streamlit
+pandas
+PyPDF2
+python-docx
+spacy
+google-generativeai
+python-dotenv

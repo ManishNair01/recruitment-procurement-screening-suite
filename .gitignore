@@ -1,0 +1,13 @@
+# Secrets — never commit
+.env
+
+# Local folder paths, not meant to be shared/committed
+config.json
+
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller build output — large, fully regenerable from ScreeningSuite.spec
+build/
+dist/
