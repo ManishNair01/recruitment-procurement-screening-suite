@@ -49,11 +49,11 @@ if __name__ == "__main__":
         # Same palette as .streamlit/config.toml, passed as flags since
         # this is what's actually reliable for a frozen build (see
         # module docstring).
-        "--theme.base=light",
-        "--theme.primaryColor=#6C5CE7",
-        "--theme.backgroundColor=#FFFFFF",
-        "--theme.secondaryBackgroundColor=#F4F5F9",
-        "--theme.textColor=#1E1E2E",
+        "--theme.base=dark",
+        "--theme.primaryColor=#6366F1",
+        "--theme.backgroundColor=#0B0F19",
+        "--theme.secondaryBackgroundColor=#131B2E",
+        "--theme.textColor=#F8FAFC",
         "--theme.font=sans serif",
         "--browser.gatherUsageStats=false",
         "--server.headless=false",

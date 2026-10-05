@@ -1,20 +1,25 @@
 """
 Shared helpers for the screening tools (resume screening, TS <-> proposal
-matching) — both structure their Gemini prompts the same way (a fixed set
+matching) — both structure their LLM prompts the same way (a fixed set
 of "LABEL:" sections) and need the same tolerant parsing to pull
 structured fields back out of the response text. Also holds the
-config.json load/save helpers each tool's sidebar uses for its folder
-settings, so paths live in one file instead of hardcoded in each script.
+OpenRouter call used by both tools, and the config.json load/save helpers
+each tool's sidebar uses for its folder settings, so paths live in one
+file instead of hardcoded in each script.
 """
 
+import html
 import json
 import os
 import re
 import sys
+import time
+from datetime import date
 from pathlib import Path
 
+import requests
 import streamlit as st
-from dotenv import load_dotenv, set_key
+from dotenv import load_dotenv
 
 
 # When frozen by PyInstaller, __file__ resolves inside the temporary
@@ -30,45 +35,178 @@ else:
 CONFIG_PATH = _BASE_DIR / "config.json"
 ENV_PATH = _BASE_DIR / ".env"
 
+# A .env baked into the build by ScreeningSuite.spec (so recipients just
+# open the app). PyInstaller puts bundled data in sys._MEIPASS (the
+# _internal folder for --onedir), which is not the exe's own folder, so
+# it needs its own path. None when running from source.
+BUNDLED_ENV_PATH = (
+    Path(getattr(sys, "_MEIPASS", _BASE_DIR)) / ".env"
+    if getattr(sys, "frozen", False)
+    else None
+)
+
 
 def load_env() -> None:
-    """Loads GEMINI_API_KEY (and anything else) from .env next to this
-    file into the process environment, if present. Safe to call even
-    when .env doesn't exist — an already-set shell/user env var still
-    works either way, since load_dotenv() doesn't override existing
-    environment variables by default."""
+    """Loads OPENROUTER_API_KEY (and anything else) from .env into the
+    process environment, if present. Safe to call even when no .env
+    exists. load_dotenv() never overrides a variable that's already set,
+    so precedence is: real shell/user env var, then a .env next to the
+    app/exe (lets you override a shipped build without rebuilding), then
+    the .env bundled into a frozen build."""
     load_dotenv(ENV_PATH)
+    if BUNDLED_ENV_PATH is not None:
+        load_dotenv(BUNDLED_ENV_PATH)
 
 
 def ensure_api_key() -> str:
-    """Returns a usable GEMINI_API_KEY. If none is set (env var or .env),
-    renders a one-time setup form in the page asking for it, saves it to
-    .env next to the app, and stops the script — so someone running a
-    packaged build doesn't need to know what a .env file is, let alone
-    hand-edit one. Call this once per entry point instead of reading the
-    env var directly."""
+    """Returns a usable OPENROUTER_API_KEY (env var or .env). If none is
+    set, shows an error saying where to put one and stops the script,
+    rather than letting every screening row fail with an API error. Call
+    this once per entry point before generate_text(), which reads the key
+    from the environment this populates."""
     load_env()
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if api_key and api_key.lower() != "your-key-here":
         return api_key
 
-    st.title("🧭 Screening Suite — First-time setup")
-    st.info(
-        "Enter your Gemini API key to continue. It's saved locally to a "
-        "`.env` file next to this app and only ever sent to Google's API "
-        "when you run a screening — never anywhere else."
+    st.error(
+        "No OpenRouter API key found. Set `OPENROUTER_API_KEY` as an "
+        f"environment variable, or add it to `{ENV_PATH}` "
+        "(see `.env.example`), then reload this page."
     )
-    key_input = st.text_input(
-        "Gemini API key", type="password", key="setup_api_key_input"
-    )
-    if st.button("Save and continue", type="primary", key="setup_api_key_button"):
-        if not key_input.strip():
-            st.error("Enter a key first.")
-        else:
-            ENV_PATH.touch(exist_ok=True)
-            set_key(str(ENV_PATH), "GEMINI_API_KEY", key_input.strip())
-            st.rerun()
     st.stop()
+
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# Single source of truth for the model — an OpenRouter slug
+# ("<provider>/<model>"). Update here if it gets retired, or override
+# without touching code by setting OPENROUTER_MODEL (env var or .env).
+# Keep this an open-weights model with a permissive licence (this one is
+# MIT, weights on Hugging Face). It's also served by ~30 providers, so
+# OpenRouter can fail over when one is rate-limited.
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+
+# Seconds. Long resume/proposal prompts with an 8k-token cap can
+# legitimately take a while; this just keeps a dead connection from
+# hanging the whole screening run forever.
+REQUEST_TIMEOUT = 120
+
+# Used when a caller doesn't pass max_tokens. Without a cap OpenRouter
+# reserves the model's full completion limit (131k+ here) against the
+# key's credit, and a credit-limited key gets HTTP 402 before generating
+# anything. Callers that expect long output pass their own (8192).
+DEFAULT_MAX_TOKENS = 1024
+
+
+# OpenRouter spreads one model over many providers, and they don't all
+# behave: a reply can be cut off, die mid-stream (finish_reason "error"),
+# or arrive with the model's raw thinking mixed into the answer. The
+# parsers would turn any of those into blank or garbled table cells with
+# no warning, so such replies are retried (a retry usually lands on a
+# different provider) and, if still bad, raised as errors instead.
+MAX_ATTEMPTS = 3
+RETRY_DELAY = 2  # seconds
+_THINKING_LEAK = ("end▁of▁thinking", "</think>", "<think>")
+
+
+class OpenRouterError(RuntimeError):
+    """An OpenRouter call failed or came back with no usable text."""
+
+
+class _RetryableError(OpenRouterError):
+    """A failure worth another attempt (transient, or a bad reply)."""
+
+
+def generate_text(prompt: str, max_tokens=None) -> str:
+    """Sends `prompt` as a single user message to OpenRouter and returns
+    the reply text. Raises OpenRouterError on any failure (missing key,
+    network error, HTTP/API error, an empty, truncated or garbled reply)
+    — callers decide whether to surface that or swallow it into the
+    results table. Transient failures and bad replies are retried up to
+    MAX_ATTEMPTS times first."""
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        raise OpenRouterError("OPENROUTER_API_KEY is not set (call ensure_api_key() first).")
+
+    payload = {
+        "model": os.environ.get("OPENROUTER_MODEL", "").strip() or DEFAULT_MODEL,
+        "messages": [
+            # The prompts ask for tenure "so far" but never give a date,
+            # and a model with no clock guesses the year.
+            {"role": "system", "content": f"Today's date is {date.today().isoformat()}."},
+            {"role": "user", "content": prompt},
+        ],
+        # The default model is a reasoning model whose hidden thinking
+        # tokens count against max_tokens, so a long resume can use the
+        # whole budget and come back empty (finish_reason=length). These
+        # are extraction/ranking prompts with a fixed output format and
+        # don't need it; models that can't toggle it ignore the field.
+        "reasoning": {"enabled": False},
+        "max_tokens": max_tokens or DEFAULT_MAX_TOKENS,
+    }
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return _request_once(payload, api_key)
+        except _RetryableError as exc:
+            if attempt == MAX_ATTEMPTS:
+                raise OpenRouterError(f"{exc} (gave up after {MAX_ATTEMPTS} attempts)") from exc
+            time.sleep(RETRY_DELAY)
+
+
+def _request_once(payload: dict, api_key: str) -> str:
+    """One API call. Returns the reply text, or raises _RetryableError for
+    transient failures and unusable replies, OpenRouterError for the rest
+    (bad key, out of credit, ...), which another attempt won't fix."""
+    try:
+        response = requests.post(
+            OPENROUTER_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise _RetryableError(f"request failed: {exc}") from exc
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+
+    # OpenRouter can also return HTTP 200 with an "error" body when the
+    # upstream provider fails mid-request, so check both.
+    if response.status_code != 200 or "error" in data:
+        error = data.get("error")
+        detail = error.get("message") if isinstance(error, dict) else response.text[:300]
+        message = f"HTTP {response.status_code}: {detail}"
+        # If OpenRouter reports that key cannot afford requested max_tokens, auto-clamp and retry
+        if response.status_code == 402:
+            num_match = re.search(r"can only afford (\d+)", detail)
+            if num_match:
+                afford = int(num_match.group(1))
+                if afford >= 500 and payload.get("max_tokens", 0) > afford:
+                    payload["max_tokens"] = afford - 100
+                    raise _RetryableError(f"Clamped max_tokens to {payload['max_tokens']} (afforded: {afford})")
+        transient = response.status_code in (408, 429) or response.status_code >= 500
+        # A 200 carrying an "error" body is an upstream provider failure.
+        if transient or response.status_code == 200:
+            raise _RetryableError(message)
+        raise OpenRouterError(message)
+
+    choices = data.get("choices") or []
+    choice = choices[0] if choices else {}
+    finish = choice.get("finish_reason", "unknown")
+    text = ((choice.get("message") or {}).get("content") or "").strip()
+    if not text:
+        raise _RetryableError(f"no text returned (finish_reason={finish})")
+    if finish in ("length", "error"):
+        raise _RetryableError(f"reply was cut off (finish_reason={finish})")
+    if any(marker in text for marker in _THINKING_LEAK):
+        raise _RetryableError("reply contained the model's raw reasoning instead of the answer")
+    return text
 
 
 DEFAULT_CONFIG = {
@@ -139,83 +277,619 @@ def extract_bullets(analysis_text: str, label: str, section_labels):
 
 # The color theme itself (accent color, background, font) lives in
 # .streamlit/config.toml — this is the polish Streamlit's theme system
-# can't reach: spacing, alert/button/dataframe shape, and trimming the
-# default chrome. Call once per page load, not per widget — it's cheap,
-# but there's no reason to inject the same <style> block twice.
+# can't reach: spacing, alert/button/dataframe shape, glassmorphism,
+# executive KPI cards, dossier badges, and trimming default chrome.
 _CUSTOM_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
 
-html, body, [class*="css"] {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+html, body, [class*="css"], .stMarkdown, .stText {
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: #F8FAFC;
 }
 
-/* Trim the default top padding so the page doesn't feel like it starts
-   halfway down the screen */
+/* Page container with top ambient glow */
+.stApp {
+    background-color: #0B0F19;
+    background-image: 
+        radial-gradient(ellipse 70% 40% at 50% -10%, rgba(99, 102, 241, 0.12), transparent),
+        radial-gradient(ellipse 40% 30% at 90% 10%, rgba(139, 92, 246, 0.08), transparent);
+    background-attachment: fixed;
+}
+
 .block-container {
-    padding-top: 2.5rem;
-    padding-bottom: 3rem;
-    max-width: 1200px;
+    padding-top: 1.75rem;
+    padding-bottom: 3.5rem;
+    max-width: 1240px;
 }
 
-/* Hide the "Made with Streamlit" footer — keep the menu (Rerun/Settings) */
+/* Hide default streamlit footer, keep header controls */
 footer { visibility: hidden; }
 
-h1, h2, h3 {
-    font-weight: 600;
-    letter-spacing: -0.01em;
+/* Refined Typography */
+h1, h2, h3, h4 {
+    font-family: 'Plus Jakarta Sans', sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: #FFFFFF;
+}
+
+h1 {
+    font-size: 2.1rem;
+    line-height: 1.2;
 }
 
 h2 {
-    border-bottom: 1px solid #ECECF4;
-    padding-bottom: 0.5rem;
+    font-size: 1.45rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding-bottom: 0.6rem;
+    margin-top: 1.25rem;
+    margin-bottom: 1rem;
 }
 
-/* Alert boxes (warning/success/error) — soften into rounded cards */
-div[data-testid="stAlert"] {
-    border-radius: 10px;
-    border: 1px solid rgba(0, 0, 0, 0.06);
+h3 {
+    font-size: 1.15rem;
+    color: #E2E8F0;
 }
 
-/* Buttons — rounded, subtle lift on hover */
-.stButton > button, .stDownloadButton > button {
-    border-radius: 8px;
-    font-weight: 500;
-    transition: transform 0.05s ease-in, box-shadow 0.15s ease-in;
-}
-.stButton > button:hover, .stDownloadButton > button:hover {
-    box-shadow: 0 2px 8px rgba(108, 92, 231, 0.25);
+p, span, label {
+    color: #CBD5E1;
 }
 
-/* Text inputs — rounded to match buttons */
-.stTextInput > div > div > input {
-    border-radius: 8px;
+/* Executive Hero Banner */
+.hero-banner {
+    background: linear-gradient(135deg, rgba(26, 34, 52, 0.75) 0%, rgba(15, 23, 42, 0.9) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    padding: 1.5rem 1.8rem;
+    margin-bottom: 1.5rem;
+    backdrop-filter: blur(14px);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+}
+.hero-title-group {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+}
+.hero-icon-box {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.25) 0%, rgba(139, 92, 246, 0.2) 100%);
+    border: 1px solid rgba(99, 102, 241, 0.4);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.75rem;
+    box-shadow: 0 0 20px rgba(99, 102, 241, 0.25);
+}
+.hero-title {
+    margin: 0;
+    font-size: 1.65rem;
+    font-weight: 800;
+    color: #FFFFFF;
+    letter-spacing: -0.02em;
+}
+.hero-subtitle {
+    margin: 0.2rem 0 0 0;
+    font-size: 0.88rem;
+    color: #94A3B8;
+}
+.hero-badge {
+    background: rgba(99, 102, 241, 0.15);
+    color: #A5B4FC;
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    border-radius: 20px;
+    padding: 0.35rem 0.85rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+.live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: #10B981;
+    box-shadow: 0 0 8px #10B981;
+    display: inline-block;
 }
 
-/* Dataframe — rounded container with a soft border instead of a hard edge */
-div[data-testid="stDataFrame"] {
-    border-radius: 10px;
+/* Executive KPI Grid */
+.kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 1rem;
+    margin: 1.25rem 0 1.75rem 0;
+}
+.kpi-card {
+    background: linear-gradient(145deg, rgba(26, 34, 55, 0.75) 0%, rgba(15, 23, 42, 0.9) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 1.15rem 1.25rem;
+    position: relative;
     overflow: hidden;
-    border: 1px solid #ECECF4;
+    backdrop-filter: blur(12px);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.kpi-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(99, 102, 241, 0.4);
+    box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.45), 0 0 20px rgba(99, 102, 241, 0.15);
+}
+.kpi-accent-bar {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+}
+.kpi-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.5rem;
+}
+.kpi-label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #94A3B8;
+}
+.kpi-icon-wrap {
+    font-size: 1.15rem;
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.kpi-value {
+    font-size: 1.95rem;
+    font-weight: 800;
+    color: #FFFFFF;
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+}
+.kpi-subtext {
+    font-size: 0.78rem;
+    color: #64748B;
+    margin-top: 0.35rem;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
 }
 
-/* Expander — rounded, slightly separated from surrounding content */
-div[data-testid="stExpander"] {
+/* Status Badges */
+.badge-strong {
+    background: rgba(16, 185, 129, 0.15);
+    color: #34D399;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.badge-partial {
+    background: rgba(245, 158, 11, 0.15);
+    color: #FBBF24;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.badge-unfit {
+    background: rgba(239, 68, 68, 0.15);
+    color: #F87171;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.badge-cyan {
+    background: rgba(6, 182, 212, 0.15);
+    color: #22D3EE;
+    border: 1px solid rgba(6, 182, 212, 0.35);
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+/* Candidate & Proposal Dossier Cards */
+.dossier-card {
+    background: linear-gradient(145deg, rgba(22, 30, 48, 0.8) 0%, rgba(15, 23, 42, 0.95) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 1.35rem 1.45rem;
+    margin-bottom: 1.25rem;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(10px);
+    transition: all 0.2s ease;
+}
+.dossier-card:hover {
+    border-color: rgba(99, 102, 241, 0.35);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4), 0 0 15px rgba(99, 102, 241, 0.1);
+}
+.dossier-header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    padding-bottom: 0.9rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    margin-bottom: 1rem;
+}
+.dossier-title-group {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+}
+.rank-pill {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.25) 0%, rgba(79, 70, 229, 0.35) 100%);
+    color: #C7D2FE;
+    border: 1px solid rgba(99, 102, 241, 0.4);
+    border-radius: 8px;
+    font-size: 0.82rem;
+    font-weight: 700;
+    padding: 3px 10px;
+    letter-spacing: -0.01em;
+}
+.dossier-name {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #FFFFFF;
+    margin: 0;
+}
+.metric-chip {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 0.82rem;
+    color: #CBD5E1;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.skill-tag {
+    background: rgba(99, 102, 241, 0.12);
+    color: #A5B4FC;
+    border: 1px solid rgba(99, 102, 241, 0.25);
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 0.78rem;
+    font-weight: 500;
+    display: inline-block;
+    margin: 2px 4px 4px 0;
+}
+.dossier-section-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #94A3B8;
+    margin: 0.75rem 0 0.4rem 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.dossier-item {
+    font-size: 0.84rem;
+    color: #E2E8F0;
+    margin-bottom: 0.3rem;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    line-height: 1.4;
+}
+.caveat-banner {
+    background: rgba(245, 158, 11, 0.08);
+    border-left: 3px solid #F59E0B;
+    border-radius: 0 8px 8px 0;
+    padding: 0.65rem 0.95rem;
+    font-size: 0.82rem;
+    color: #FDE68A;
+    margin-top: 0.65rem;
+    line-height: 1.45;
+}
+
+/* File Explorer Tiles */
+.file-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
+    gap: 0.85rem;
+    margin-top: 0.5rem;
+}
+.file-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 1rem 0.8rem;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    background: rgba(19, 27, 46, 0.65);
+    text-align: center;
+    transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+    position: relative;
+    overflow: hidden;
+}
+.file-tile:hover {
+    background: rgba(28, 39, 66, 0.85);
+    border-color: rgba(99, 102, 241, 0.45);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.4), 0 0 16px rgba(99, 102, 241, 0.2);
+}
+.file-tile .file-icon-box {
+    width: 44px;
+    height: 44px;
     border-radius: 10px;
-    border: 1px solid #ECECF4;
+    background: rgba(99, 102, 241, 0.12);
+    border: 1px solid rgba(99, 102, 241, 0.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.5rem;
+    box-shadow: 0 2px 10px rgba(99, 102, 241, 0.15);
+}
+.file-tile .file-name {
+    font-size: 0.82rem;
+    font-weight: 500;
+    color: #E2E8F0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
 }
 
-/* Sidebar — a touch more breathing room */
+/* Streamlit Native Widget Overrides */
+div[data-testid="stAlert"] {
+    background-color: rgba(19, 27, 46, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    backdrop-filter: blur(10px);
+}
+
+.stButton > button {
+    background: linear-gradient(135deg, #6366F1 0%, #4F46E5 100%) !important;
+    color: #FFFFFF !important;
+    border: 1px solid rgba(255, 255, 255, 0.15) !important;
+    border-radius: 9px !important;
+    font-weight: 600 !important;
+    padding: 0.55rem 1.35rem !important;
+    box-shadow: 0 2px 12px rgba(99, 102, 241, 0.35) !important;
+    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+.stButton > button:hover {
+    background: linear-gradient(135deg, #7C3AED 0%, #6366F1 100%) !important;
+    box-shadow: 0 4px 20px rgba(99, 102, 241, 0.55) !important;
+    transform: translateY(-1px) !important;
+    border-color: rgba(255, 255, 255, 0.25) !important;
+}
+
+.stDownloadButton > button {
+    background: rgba(30, 41, 59, 0.75) !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    border-radius: 9px !important;
+    font-weight: 600 !important;
+    padding: 0.55rem 1.35rem !important;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2) !important;
+    transition: all 0.2s ease !important;
+}
+.stDownloadButton > button:hover {
+    background: rgba(51, 65, 85, 0.9) !important;
+    border-color: #6366F1 !important;
+    box-shadow: 0 4px 16px rgba(99, 102, 241, 0.25) !important;
+    transform: translateY(-1px) !important;
+}
+
+.stTextInput > div > div > input, 
+.stSelectbox > div > div {
+    background-color: rgba(19, 27, 46, 0.75) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    color: #F8FAFC !important;
+    border-radius: 9px !important;
+    transition: all 0.2s ease !important;
+}
+.stTextInput > div > div > input:focus, 
+.stSelectbox > div > div:focus-within {
+    border-color: #6366F1 !important;
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.3) !important;
+}
+
+div[data-testid="stExpander"] {
+    background-color: rgba(19, 27, 46, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+}
+
+div[data-testid="stDataFrame"] {
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    background-color: rgba(15, 23, 42, 0.7);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+}
+
+.stTabs [data-baseweb="tab-list"] {
+    gap: 8px;
+    background-color: rgba(19, 27, 46, 0.6);
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.stTabs [data-baseweb="tab"] {
+    border-radius: 7px;
+    color: #94A3B8;
+    font-weight: 500;
+    padding: 7px 18px;
+    border: none;
+    transition: all 0.15s ease;
+}
+.stTabs [aria-selected="true"] {
+    background-color: #4F46E5 !important;
+    color: #FFFFFF !important;
+    font-weight: 600 !important;
+    box-shadow: 0 2px 10px rgba(79, 70, 229, 0.4);
+}
+
+section[data-testid="stSidebar"] {
+    background-color: #0F172A;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+}
 section[data-testid="stSidebar"] > div {
     padding-top: 1.5rem;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+}
+::-webkit-scrollbar-track {
+    background: rgba(11, 15, 25, 0.8);
+}
+::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.15);
+    border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(99, 102, 241, 0.4);
 }
 </style>
 """
 
 
 def inject_custom_css() -> None:
-    """Applies the shared visual polish (fonts, rounded corners, spacing)
-    on top of the .streamlit/config.toml color theme. Call once per page
-    load from each entry point (not from inside render()), so it isn't
-    injected twice when a tool also runs standalone."""
+    """Applies the modern executive dark visual polish (fonts, glassmorphic
+    cards, glowing buttons, spacing, KPI cards). Call once per page load from
+    each entry point."""
     st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
+
+
+def render_hero_banner(title: str, subtitle: str, badge: str = "Decision Support AI", icon: str = "🧭") -> None:
+    """Renders a sleek executive header banner with subtle gradient glow
+    and live status badge."""
+    banner_html = f"""
+    <div class="hero-banner">
+        <div class="hero-title-group">
+            <div class="hero-icon-box">{icon}</div>
+            <div>
+                <h1 class="hero-title">{html.escape(title)}</h1>
+                <p class="hero-subtitle">{html.escape(subtitle)}</p>
+            </div>
+        </div>
+        <div class="hero-badge">
+            <span class="live-dot"></span>
+            <span>{html.escape(badge)}</span>
+        </div>
+    </div>
+    """
+    st.markdown(banner_html, unsafe_allow_html=True)
+
+
+def render_kpi_row(cards: list) -> None:
+    """Renders a row of responsive executive KPI stat cards.
+    Each card dict format:
+      {
+        "label": "Total Screened",
+        "value": "24",
+        "subtext": "candidates evaluated",
+        "icon": "👥",
+        "accent": "linear-gradient(90deg, #6366F1, #8B5CF6)"  (optional)
+      }
+    """
+    card_htmls = []
+    default_accents = [
+        "linear-gradient(90deg, #6366F1, #8B5CF6)",
+        "linear-gradient(90deg, #10B981, #059669)",
+        "linear-gradient(90deg, #F59E0B, #D97706)",
+        "linear-gradient(90deg, #EF4444, #DC2626)",
+        "linear-gradient(90deg, #06B6D4, #0284C7)",
+    ]
+
+    for idx, card in enumerate(cards):
+        accent = card.get("accent") or default_accents[idx % len(default_accents)]
+        label = html.escape(str(card.get("label", "")))
+        value = html.escape(str(card.get("value", "")))
+        subtext = html.escape(str(card.get("subtext", "")))
+        icon = card.get("icon", "📊")
+
+        subtext_html = f'<div class="kpi-subtext">{subtext}</div>' if subtext else ""
+        card_htmls.append(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-accent-bar" style="background: {accent};"></div>
+                <div class="kpi-header">
+                    <span class="kpi-label">{label}</span>
+                    <div class="kpi-icon-wrap">{icon}</div>
+                </div>
+                <div class="kpi-value">{value}</div>
+                {subtext_html}
+            </div>
+            """
+        )
+
+    grid_html = f'<div class="kpi-grid">{"".join(card_htmls)}</div>'
+    st.markdown(grid_html, unsafe_allow_html=True)
+
+
+def list_pdf_names(folder_path, keywords=None):
+    """Sorted filenames of the PDFs in `folder_path`; [] if the folder is
+    blank, missing, or unreadable. If `keywords` is given, only filenames
+    containing at least one (case-insensitive) are kept."""
+    try:
+        names = sorted(f for f in os.listdir(folder_path) if f.lower().endswith(".pdf"))
+    except OSError:
+        return []
+    if keywords is not None:
+        names = [n for n in names if any(kw in n.lower() for kw in keywords)]
+    return names
+
+
+def render_file_tiles(folder, title, empty_message, keywords=None) -> None:
+    """Shows each PDF in `folder` as an executive document tile inside an
+    expander headed `title (N)`."""
+    if not folder.strip():
+        return
+    names = list_pdf_names(folder.strip(), keywords)
+    with st.expander(f"{title} ({len(names)})", expanded=True):
+        if not names:
+            st.caption(empty_message)
+            return
+        tiles = "".join(
+            f'<div class="file-tile" title="{html.escape(name)}">'
+            f'<div class="file-icon-box">📄</div>'
+            f'<div class="file-name">{html.escape(Path(name).stem)}</div>'
+            f"</div>"
+            for name in names
+        )
+        st.markdown(f'<div class="file-grid">{tiles}</div>', unsafe_allow_html=True)
+

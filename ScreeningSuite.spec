@@ -14,14 +14,11 @@
 #     `from .cli.info import info` unconditionally, and spacy/cli/__init__.py
 #     itself unconditionally imports most of its subcommands at package-init
 #     time — there's no clean submodule boundary to cut there.
-#   - googleapiclient can't be excluded: google.generativeai's client.py does
-#     `import googleapiclient.http` / `.discovery` at module level. Its bulk
-#     (~100MB) is a bundled discovery_cache of static JSON for every Google
-#     API, though — dead weight since our code path is build_from_document()
-#     (an explicit document), never build(serviceName) (which is what
-#     actually consults that cache). That gets stripped from a.datas below
-#     instead of via `excludes`, since it's data, not a module.
+#   - LLM calls go through plain `requests` (see screening_utils.generate_text),
+#     so there's no provider SDK to collect — requests/certifi come in
+#     automatically as Streamlit dependencies.
 
+import os
 import sys
 sys.setrecursionlimit(sys.getrecursionlimit() * 5)
 
@@ -32,7 +29,7 @@ binaries = []
 hiddenimports = ["streamlit.web.cli"]
 
 for pkg in (
-    "streamlit", "spacy", "en_core_web_sm", "google.generativeai",
+    "streamlit", "spacy", "en_core_web_sm",
     "PyPDF2", "docx", "dotenv",
 ):
     pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(pkg)
@@ -51,6 +48,18 @@ datas += [
     ("screening_utils.py", "."),
     ("redact.py", "."),
 ]
+
+# Ship the API key inside the build so recipients can just open the app.
+# screening_utils.load_env() reads this copy (from _internal/) as a
+# fallback. Whatever is in .env gets bundled, so keep it to the key only.
+# Fail loudly rather than silently building an exe that can't call the API.
+if not os.path.exists(".env"):
+    raise SystemExit(
+        "Build aborted: .env not found. Create it from .env.example "
+        "(with OPENROUTER_API_KEY set) before building, since it's bundled "
+        "into the exe."
+    )
+datas += [(".env", ".")]
 
 a = Analysis(
     ["run_frozen.py"],
@@ -89,12 +98,6 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
-
-# googleapiclient.discovery_cache is a bundled JSON cache for every
-# Google API's discovery document, used only by discovery.build(name) —
-# our code (via google.generativeai) uses build_from_document() instead,
-# which never touches it. ~100MB of dead weight otherwise.
-a.datas = [d for d in a.datas if "discovery_cache" not in d[0]]
 
 pyz = PYZ(a.pure)
 

@@ -3,5 +3,5 @@ pandas
 PyPDF2
 python-docx
 spacy
-google-generativeai
+requests
 python-dotenv

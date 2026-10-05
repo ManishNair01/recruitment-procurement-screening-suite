@@ -9,7 +9,9 @@ Two decision-support tools behind one app:
   technical spec, relative to each other (price, delivery timeline,
   requirement coverage, key strengths, gaps, caveats). Strips person
   names, phone numbers, and emails from the PDFs in memory before
-  anything is sent to the API.
+  anything is sent to the API. The delivery column shows "As per TS"
+  when a proposal gives no timeline of its own and just defers to the
+  spec's schedule, and "—" when none is stated at all.
 
 Both export their results table as CSV.
 
@@ -20,15 +22,25 @@ Both export their results table as CSV.
    pip install -r requirements.txt
    python -m spacy download en_core_web_sm
    ```
-2. Set your Gemini API key, either way:
+2. Set your [OpenRouter](https://openrouter.ai/keys) API key, either way:
    - **Environment variable** (session-only unless set at the user/system level):
      ```powershell
-     $env:GEMINI_API_KEY = "your-key-here"
+     $env:OPENROUTER_API_KEY = "your-key-here"
      ```
    - **.env file** (persists across sessions, convenient for local dev):
      copy `.env.example` to `.env` and fill in your real key. `.env` is
      gitignored, so it never gets committed. A real environment variable
      always takes precedence over `.env` if both are set.
+
+   The model defaults to `deepseek/deepseek-v4.1-flash` (`DEFAULT_MODEL` in
+   `screening_utils.py`) — an open-weights, MIT-licensed model, served by
+   many providers so one provider's rate limit doesn't stall a run. To try
+   a different one without editing code, set `OPENROUTER_MODEL` to another
+   [OpenRouter model slug](https://openrouter.ai/models) — as an env var or
+   in `.env`. Stick to open-weights models (e.g. `z-ai/glm-5.3-flash`,
+   `qwen/qwen3.6-35b-a3b`, `google/gemma-4-31b-it`). Note that OpenRouter forwards your prompts
+   (resume / proposal text) to whichever provider serves that model, so
+   check the provider's data policy if that matters for your documents.
 3. Run the combined app:
    ```bash
    streamlit run app_screening_suite.py
@@ -56,13 +68,28 @@ plumbing that's easy to break by "simplifying").
    ```
 3. Ship the whole `dist/ScreeningSuite/` folder (not just the `.exe` —
    it needs everything in `_internal` alongside it). Recipients double-click
-   `ScreeningSuite.exe`; on first launch it'll ask for a Gemini API key and
-   save it to a `.env` next to the exe, then behaves exactly like the
+   `ScreeningSuite.exe` and use it straight away — your `.env` (with
+   `OPENROUTER_API_KEY`) is baked into the build, so there's no key prompt
+   and nothing for them to configure. Otherwise it behaves exactly like the
    source version, folder settings included.
 
+   The build **requires a `.env` in this folder** and aborts without one.
+   At runtime the key is looked up in this order: a real
+   `OPENROUTER_API_KEY` environment variable, then a `.env` next to the
+   exe (drop one in to override the shipped key without rebuilding), then
+   the bundled copy in `_internal/`.
+
+   > **The key ships in plain text.** Anyone with the folder can read
+   > `_internal/.env`, so treat the key as shared with every recipient.
+   > Use a dedicated OpenRouter key with a credit limit set (and revoke it
+   > if the build leaks), not your main one. Everything in `.env` gets
+   > bundled, so keep that file to just the key.
+
 **Known trade-offs of the current build:**
-- It's `--onedir`, not `--onefile` — a folder (~1 GB, mostly Streamlit +
-  spaCy + Google's SDK) rather than a single file, and deliberately so:
+- It's `--onedir`, not `--onefile` — a folder (~1 GB; the biggest pieces
+  are spaCy, pyarrow, and the MKL math DLLs, with Streamlit's own files on
+  top — dropping the Google SDK for OpenRouter only saved a few MB)
+  rather than a single file, and deliberately so:
   `--onefile` re-extracts everything to a temp directory on every launch,
   which for this dependency set means a much slower startup. `--onedir`
   starts fast and is easier to debug if something goes wrong on a
@@ -74,15 +101,14 @@ plumbing that's easy to break by "simplifying").
   from a conda env that doesn't have them at all would skip the need for
   that specific workaround, though the exclude list still trims other
   genuinely-unused packages (PyQt5, matplotlib, scipy, jedi/IPython/Jupyter,
-  spaCy's own test suite, and a ~100MB unused Google API discovery cache)
-  regardless of what else is installed in the build env — verified spaCy's
-  full NER pipeline (load → tag → parse → extract entities) still works
-  with scipy excluded, and both tools load cleanly end-to-end in the built
-  exe. That took the build from ~1.3GB down to ~1GB; spaCy's own compiled
-  Cython binaries (pipeline/tokens/matcher), pyarrow (needed by Streamlit's
-  dataframe rendering), and blis/grpc (needed by spaCy/Google's SDK) make
-  up most of what's left, and aren't trimmable without losing
-  functionality.
+  and spaCy's own test suite) regardless of what else is installed in the
+  build env — verified spaCy's full NER pipeline (load → tag → parse →
+  extract entities) still works with scipy excluded, and both tools load
+  cleanly end-to-end in the built exe. That took the build from ~1.3GB
+  down to ~1GB; spaCy's own compiled Cython binaries
+  (pipeline/tokens/matcher) and pyarrow (needed by Streamlit's dataframe
+  rendering) make up most of what's left, and aren't trimmable without
+  losing functionality.
 
 Three non-obvious things `run_frozen.py` (the actual PyInstaller entry
 point, distinct from the normal `streamlit run` path) has to handle,
@@ -109,6 +135,11 @@ folders are independent of each other; TS and Proposal PDFs can share one
 folder since they're told apart by filename keywords (also editable in
 that same expander).
 
+Once a JD folder is set, Resume Screening lists the JDs it finds there as
+icon tiles ("Available job descriptions"), so you can see which roles are
+on offer — the "Role to screen for" box matches against these filenames.
+Hover a tile for the full filename.
+
 ## Files
 
 | File | Purpose |
@@ -117,7 +148,7 @@ that same expander).
 | `app_batch_screen.py` | Resume screening tool (also runs standalone). |
 | `app_ts_proposal_match.py` | TS ↔ proposal matching tool (also runs standalone). |
 | `redact.py` | Local PII redaction (names/emails/phones/orgs); also usable as a standalone CLI — see its own docstring. |
-| `screening_utils.py` | Shared response-parsing helpers + config.json load/save. |
+| `screening_utils.py` | Shared OpenRouter call, response-parsing helpers, and config.json load/save. |
 | `config.json` | Your saved folder paths and keywords (created/updated from the UI, not meant to be hand-edited). |
 | `run_frozen.py` | PyInstaller entry point — only used when building the `.exe`, not part of the normal `streamlit run` workflow. |
 | `ScreeningSuite.spec` | PyInstaller build recipe — see "Building a standalone .exe" above. |
@@ -129,4 +160,4 @@ that same expander).
 - No vector database or embedding search here by design — fine for the
   handful-of-documents-per-run scale this is built for. If a folder grows
   into the hundreds, add a cheap local pre-filter before sending
-  everything to Gemini.
+  everything to the LLM.
