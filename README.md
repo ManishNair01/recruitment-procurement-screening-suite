@@ -67,23 +67,15 @@ plumbing that's easy to break by "simplifying").
    pyinstaller --noconfirm ScreeningSuite.spec
    ```
 3. Ship the whole `dist/ScreeningSuite/` folder (not just the `.exe` —
-   it needs everything in `_internal` alongside it). Recipients double-click
-   `ScreeningSuite.exe` and use it straight away — your `.env` (with
-   `OPENROUTER_API_KEY`) is baked into the build, so there's no key prompt
-   and nothing for them to configure. Otherwise it behaves exactly like the
-   source version, folder settings included.
+   it needs everything in `_internal` alongside it).
+4. Each recipient uses their own OpenRouter key: they copy
+   `.env.example` to a file named `.env` next to `ScreeningSuite.exe` and
+   put their key in it, or set `OPENROUTER_API_KEY` as an environment
+   variable.
 
-   The build **requires a `.env` in this folder** and aborts without one.
-   At runtime the key is looked up in this order: a real
-   `OPENROUTER_API_KEY` environment variable, then a `.env` next to the
-   exe (drop one in to override the shipped key without rebuilding), then
-   the bundled copy in `_internal/`.
-
-   > **The key ships in plain text.** Anyone with the folder can read
-   > `_internal/.env`, so treat the key as shared with every recipient.
-   > Use a dedicated OpenRouter key with a credit limit set (and revoke it
-   > if the build leaks), not your main one. Everything in `.env` gets
-   > bundled, so keep that file to just the key.
+   No key is bundled into the build. Don't add one: anyone with the folder
+   could read it. Don't ship a folder you have run yourself without
+   removing your own `.env` from it.
 
 **Known trade-offs of the current build:**
 - It's `--onedir`, not `--onefile` — a folder (~1 GB; the biggest pieces

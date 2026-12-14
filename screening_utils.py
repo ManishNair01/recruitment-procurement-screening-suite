@@ -35,27 +35,14 @@ else:
 CONFIG_PATH = _BASE_DIR / "config.json"
 ENV_PATH = _BASE_DIR / ".env"
 
-# A .env baked into the build by ScreeningSuite.spec (so recipients just
-# open the app). PyInstaller puts bundled data in sys._MEIPASS (the
-# _internal folder for --onedir), which is not the exe's own folder, so
-# it needs its own path. None when running from source.
-BUNDLED_ENV_PATH = (
-    Path(getattr(sys, "_MEIPASS", _BASE_DIR)) / ".env"
-    if getattr(sys, "frozen", False)
-    else None
-)
-
 
 def load_env() -> None:
     """Loads OPENROUTER_API_KEY (and anything else) from .env into the
     process environment, if present. Safe to call even when no .env
     exists. load_dotenv() never overrides a variable that's already set,
-    so precedence is: real shell/user env var, then a .env next to the
-    app/exe (lets you override a shipped build without rebuilding), then
-    the .env bundled into a frozen build."""
+    so a real shell/user env var takes precedence over the .env next to
+    the app/exe."""
     load_dotenv(ENV_PATH)
-    if BUNDLED_ENV_PATH is not None:
-        load_dotenv(BUNDLED_ENV_PATH)
 
 
 def ensure_api_key() -> str:
