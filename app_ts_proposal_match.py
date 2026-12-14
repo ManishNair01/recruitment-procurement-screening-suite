@@ -10,12 +10,14 @@ vendor proposals, plus a spec name typed in by the user, this:
      timeline, requirement coverage, key strengths, gaps, and caveats —
      downloadable as CSV
 
-This reads the raw source PDFs directly and strips person names, phone
-numbers, and email addresses in memory (reusing the regex/NER logic
-from redact.py) before any text is sent to OpenRouter. Company
-names and monetary figures are left intact, since they matter for the
-compliance comparison. Nothing touches disk as a sanitized copy — only
-the redacted-in-memory text leaves this process.
+This reads the raw source PDFs directly and strips phone numbers, email
+addresses and person names in memory (see redact.py) before any text is
+sent to OpenRouter. spaCy often reads products and standards ("Tekla",
+"Eurocode") as people, so in specs names are only removed from sign-off
+and contact lines, and a proposal keeps what the spec's other lines
+mention. Company names and monetary figures are left intact, since they
+matter for the compliance comparison. Nothing touches disk as a sanitized
+copy — only the redacted-in-memory text leaves this process.
 
 No vector database here, for the same reason as app_batch_screen.py: at
 a handful of proposals per spec, sending everything straight to the LLM
@@ -48,11 +50,12 @@ from pathlib import Path
 import streamlit as st
 import pandas as pd
 
-from redact import read_pdf, redact_lines
+from redact import read_pdf, redact_proposal, redact_spec
 from screening_utils import (
     parse_number, extract_bullets, load_config, save_config,
     ensure_api_key, inject_custom_css, generate_text, render_file_tiles,
-    render_hero_banner, render_kpi_row, list_pdf_names,
+    render_hero_banner, render_kpi_row, list_pdf_names, file_version,
+    drop_thousands_commas,
 )
 
 
@@ -69,30 +72,40 @@ def get_nlp():
 
 
 # ---------------------------------------------------------------
-# Folder loading — runs once per session, not once per proposal/query
+# Folder loading — each file is read once, and again only if it changes
 # ---------------------------------------------------------------
 @st.cache_data
-def load_sanitized_pdfs_from_folder(folder_path, keywords):
-    """Returns {filename: full_text} for every PDF in the folder whose
-    filename contains at least one of `keywords` (case-insensitive), with
-    person names, phone numbers, and email addresses stripped. Company
-    names and monetary figures are left as-is."""
-    nlp = get_nlp()
+def read_spec(path, version):
+    return "\n".join(redact_spec(read_pdf(Path(path)), get_nlp()))
+
+
+@st.cache_data
+def read_proposal(path, version, spec_text):
+    return "\n".join(redact_proposal(read_pdf(Path(path)), get_nlp(), spec_text))
+
+
+def load_pdfs_matching(folder_path, keywords, read):
+    """Returns {filename: read(path, version)} for every PDF in the folder
+    whose filename contains at least one of `keywords` (case-insensitive)."""
     texts = {}
-    for fname in sorted(os.listdir(folder_path)):
-        lower = fname.lower()
-        if not lower.endswith(".pdf"):
-            continue
-        if not any(kw in lower for kw in keywords):
-            continue
+    for fname in list_pdf_names(folder_path, keywords):
         path = os.path.join(folder_path, fname)
-        lines = read_pdf(Path(path))
-        redacted_lines, _ = redact_lines(
-            lines, nlp, labels={"PERSON"}, allowlist=set(),
-            do_money=False, do_emails=True, do_phones=True,
-        )
-        texts[fname] = "\n".join(redacted_lines)
+        texts[fname] = read(path, file_version(path))
     return texts
+
+
+def load_specs_from_folder(folder_path, keywords):
+    """Specs with personal details removed (see redact.redact_spec)."""
+    return load_pdfs_matching(folder_path, keywords, read_spec)
+
+
+def load_proposals_from_folder(folder_path, keywords, spec_text):
+    """Proposals with personal details removed, keeping the products and
+    standards that `spec_text` names (see redact.redact_proposal)."""
+    return load_pdfs_matching(
+        folder_path, keywords,
+        lambda path, version: read_proposal(path, version, spec_text),
+    )
 
 
 # ---------------------------------------------------------------
@@ -219,7 +232,7 @@ def extract_timeline(analysis_text: str):
     lines = extract_bullets(analysis_text, "DELIVERY TIMELINE", SECTION_LABELS)
     if not lines:
         return None, False
-    line = lines[0]
+    line = drop_thousands_commas(lines[0])
     match = _TIMELINE_RE.search(line)
     if match:
         weeks = float(match.group(1)) * _WEEKS_PER_UNIT[match.group(2).lower()]
@@ -364,12 +377,11 @@ def render():
         elif not spec.strip():
             st.error("Select or enter a spec name first.")
         else:
-            ts_texts = load_sanitized_pdfs_from_folder(ts_folder, ts_keywords)
-            proposal_texts = load_sanitized_pdfs_from_folder(proposal_folder, proposal_keywords)
+            ts_texts = load_specs_from_folder(ts_folder, ts_keywords)
 
             if not ts_texts:
                 st.error(f"No .pdf files matching {ts_keywords} found in the TS folder.")
-            elif not proposal_texts:
+            elif not list_pdf_names(proposal_folder, proposal_keywords):
                 st.error(f"No .pdf files matching {proposal_keywords} found in the proposal folder.")
             else:
                 matched_ts_file = find_matching_ts(spec, ts_texts)
@@ -377,6 +389,9 @@ def render():
                     st.error(f"Couldn't find a TS matching '{spec}'. Check the TS folder filenames.")
                 else:
                     ts_text = ts_texts[matched_ts_file]
+                    proposal_texts = load_proposals_from_folder(
+                        proposal_folder, proposal_keywords, ts_text
+                    )
 
                     results = []
                     total_proposals = len(proposal_texts)

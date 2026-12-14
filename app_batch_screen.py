@@ -20,7 +20,11 @@ settings" expander in the UI and persisted to config.json (shared with
 app_ts_proposal_match.py) via screening_utils.save_config, so pointing
 this at a different JD/resume folder doesn't require editing this file.
 
-Install:  pip install streamlit PyPDF2 requests python-dotenv pandas
+Before a resume is sent to the model, the candidate's name, email
+addresses, phone numbers and profile links are removed (see
+redact.redact_resume). The Notes column says when no name was found.
+
+Install:  pip install -r requirements.txt
 Run:      streamlit run app_batch_screen.py
 
 Before running, set your OpenRouter API key as an environment variable
@@ -32,6 +36,7 @@ the OPENROUTER_MODEL env var).
 """
 
 import os
+import re
 import html
 from pathlib import Path
 import statistics
@@ -40,10 +45,12 @@ import streamlit as st
 import pandas as pd
 import PyPDF2
 
+from redact import read_pdf, redact_resume
 from screening_utils import (
     parse_number, extract_section, extract_bullets, load_config, save_config,
     ensure_api_key, inject_custom_css, generate_text, render_file_tiles,
-    render_hero_banner, render_kpi_row, list_pdf_names,
+    render_hero_banner, render_kpi_row, list_pdf_names, file_version,
+    BULLET_CHARS,
 )
 
 
@@ -56,18 +63,33 @@ SECTION_LABELS = (
 
 
 # ---------------------------------------------------------------
-# Folder loading — runs once per session, not once per resume/query
+# Folder loading — each file is read once, and again only if it changes
 # ---------------------------------------------------------------
 @st.cache_data
-def load_pdfs_from_folder(folder_path):
-    """Returns {filename: full_text} for every PDF in the folder."""
-    texts = {}
+def read_pdf_text(path, version):
+    reader = PyPDF2.PdfReader(path)
+    return "\n".join(p.extract_text() or "" for p in reader.pages)
+
+
+@st.cache_data
+def read_resume(path, version):
+    """(text to send to the model, whether the candidate's name was found)"""
+    return redact_resume(read_pdf(Path(path)), Path(path).stem)
+
+
+def load_pdfs_from_folder(folder_path, read=read_pdf_text):
+    """Returns {filename: read(path, version)} for every PDF in the folder."""
+    loaded = {}
     for fname in sorted(os.listdir(folder_path)):
         if fname.lower().endswith(".pdf"):
             path = os.path.join(folder_path, fname)
-            reader = PyPDF2.PdfReader(path)
-            texts[fname] = "\n".join(p.extract_text() or "" for p in reader.pages)
-    return texts
+            loaded[fname] = read(path, file_version(path))
+    return loaded
+
+
+def load_resumes_from_folder(folder_path):
+    """Like load_pdfs_from_folder, but with personal details removed."""
+    return load_pdfs_from_folder(folder_path, read_resume)
 
 
 # ---------------------------------------------------------------
@@ -154,9 +176,14 @@ weaker than what's asked for.
 
 
 def extract_verdict(analysis_text: str) -> str:
+    """The verdict the section opens with. The sentence after it can name
+    another one ("Partial fit, not a strong fit"), so searching the whole
+    section would pick the wrong verdict. Anything else is "Unknown", for
+    a person to check."""
     section = extract_section(analysis_text, "VERDICT", SECTION_LABELS)
+    opening = re.sub(r"^[^A-Za-z]+", "", section).lower()
     for verdict in ("Strong fit", "Partial fit", "Not a fit"):
-        if verdict.lower() in section.lower():
+        if opening.startswith(verdict.lower()):
             return verdict
     return "Unknown"
 
@@ -169,7 +196,7 @@ def extract_current_company(analysis_text: str):
     if not section:
         return None, None
 
-    line = section.splitlines()[0].strip("-• \t")
+    line = section.splitlines()[0].strip(BULLET_CHARS)
     if not line or ":" not in line:
         return None, None
 
@@ -215,6 +242,11 @@ def extract_matched_gaps_caveats(analysis_text: str):
 
 
 VERDICT_ORDER = {"Strong fit": 0, "Partial fit": 1, "Not a fit": 2, "Unknown": 3}
+
+NAME_NOT_FOUND = (
+    "Name not found, so it was not removed before sending. "
+    "Naming the file after the candidate helps."
+)
 
 
 # ---------------------------------------------------------------
@@ -296,7 +328,7 @@ def render():
             st.error("Select or enter a role name first.")
         else:
             jd_texts = load_pdfs_from_folder(jd_folder)
-            resume_texts = load_pdfs_from_folder(resume_folder)
+            resumes = load_resumes_from_folder(resume_folder)
 
             matched_jd_file = find_matching_jd(role, jd_texts)
             if not matched_jd_file:
@@ -305,9 +337,9 @@ def render():
                 jd_text = jd_texts[matched_jd_file]
 
                 results = []
-                total_to_screen = len(resume_texts)
+                total_to_screen = len(resumes)
                 progress = st.progress(0, text="Screening candidates...")
-                for i, (fname, resume_text) in enumerate(resume_texts.items()):
+                for i, (fname, (resume_text, name_found)) in enumerate(resumes.items()):
                     analysis = assess_fit(jd_text, resume_text)
                     verdict = extract_verdict(analysis)
                     company_entries = extract_company_experience(analysis)
@@ -322,6 +354,8 @@ def render():
                         and not matched and not gaps and not caveats
                     )
                     notes = f"Could not parse response: {analysis[:300]}" if nothing_parsed else ""
+                    if not name_found:
+                        notes = f"{NAME_NOT_FOUND} {notes}".strip()
 
                     results.append(
                         {

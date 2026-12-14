@@ -72,7 +72,7 @@ else:
             <div style="font-weight: 700; color: #22D3EE; margin-bottom: 0.35rem; display: flex; align-items: center; gap: 6px;">
                 <span>🛡️</span> Privacy & Procurement
             </div>
-            <span style="color: #94A3B8;">Strips personal names, phones, and emails in-memory prior to AI evaluation. Benchmarks vendor proposals by quoted cost, timeline, and technical spec coverage.</span>
+            <span style="color: #94A3B8;">Strips phones, emails, and recognised personal names in-memory prior to AI evaluation. Benchmarks vendor proposals by quoted cost, timeline, and technical spec coverage.</span>
         </div>
         """,
         unsafe_allow_html=True,
