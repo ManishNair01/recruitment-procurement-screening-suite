@@ -49,17 +49,8 @@ datas += [
     ("redact.py", "."),
 ]
 
-# Ship the API key inside the build so recipients can just open the app.
-# screening_utils.load_env() reads this copy (from _internal/) as a
-# fallback. Whatever is in .env gets bundled, so keep it to the key only.
-# Fail loudly rather than silently building an exe that can't call the API.
-if not os.path.exists(".env"):
-    raise SystemExit(
-        "Build aborted: .env not found. Create it from .env.example "
-        "(with OPENROUTER_API_KEY set) before building, since it's bundled "
-        "into the exe."
-    )
-datas += [(".env", ".")]
+# Never add .env (or anything else holding a key) to datas: everyone who gets
+# the build could read it. Each user puts their own .env next to the exe.
 
 a = Analysis(
     ["run_frozen.py"],
