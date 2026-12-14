@@ -65,13 +65,57 @@ MONEY_PATTERNS = [
 EMAIL_PATTERN = r'[A-Za-z0-9._%+\-]+@\s*[A-Za-z0-9]+(?:\s*[.\-]\s*[A-Za-z0-9]+)+'
 
 PHONE_PATTERNS = [
+    # +91 98765 43210. Has to run before the general "+" pattern, which stops
+    # one digit short on this grouping.
+    r'\+\d{1,3}[\s.\-]?\d{5}[\s.\-]?\d{5}\b',
     r'\+\d{1,3}[\s.\-]?\(?\d{1,4}\)?(?:[\s.\-]?\d{2,4}){2,4}',
     r'\(\d{2,4}\)[\s.\-]?\d{3,4}[\s.\-]?\d{3,4}',
     r'\b\d{3}[\s.\-]\d{3}[\s.\-]\d{4}\b',
     r'\b\d{5}[\s.\-]\d{5}\b',
+    # 9876543210 with no separators, unless a currency marks it as an amount.
+    r'(?<![\w₹$€£])(?<!\d[.,])(?<!INR )(?<!Rs )(?<!Rs\. )(?:0|91)?[6-9]\d{9}'
+    r'(?!\w|[.,]\d)(?!\s*(?:INR|USD|EUR|GBP|rupees|/-))',
 ]
 
+PROFILE_LINK_PATTERN = r'(?:https?://)?(?:www\.)?(?:linkedin\.com/in|github\.com)/[^\s|,;)]+'
+
+_SIGN_OFF = r"(?:prepared|reviewed|checked|approved|issued|signed)\s+by"
+_CONTACT = r"(?:name|contact(?:\s+person)?|attn|attention)"
+
+# A line about people: it has an honorific, or a sign-off or contact label.
+# Inside a sentence the label needs its colon, or "approved by the Engineer"
+# would count.
+ABOUT_PEOPLE = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|Er|Shri|Smt)\.?\s+[A-Z]"
+    rf"|(?i:\b(?:{_SIGN_OFF}|{_CONTACT})\s*:)"
+    rf"|^\s*(?i:{_SIGN_OFF})\s+[A-Z]"
+)
+# A label with no name after it: the name is on the next line. Several labels
+# on one line are a table heading.
+BARE_LABEL = re.compile(
+    rf"(?i:^\s*(?:{_SIGN_OFF}\s*:?\s*)+$|\b(?:{_SIGN_OFF}|{_CONTACT})\s*:\s*$)"
+)
+
 DEFAULT_ENTITY_LABELS = ("ORG", "PERSON")
+
+# Used to find the candidate's name on a resume. A line holding one of
+# NOT_NAME_WORDS is a heading or a job title, not a name. NAME_EXTRAS are the
+# honorifics and qualifications written around a name, which are skipped.
+NOT_NAME_WORDS = set("""
+    about analyst architect associate business career civil consultant contact
+    coordinator curriculum cv data design designer details developer director
+    education electrical engineer engineering executive experience history
+    intern lead manager mechanical objective officer personal product profile
+    professional project projects resume résumé scientist senior site skills
+    software specialist structural student summary supervisor technician
+    trainee vitae work
+""".split())
+NAME_EXTRAS = set("""
+    mr mrs ms miss dr er prof pe pmp mba phd cfa cpa csm ceng meng beng btech
+    mtech msc bsc
+""".split())
+NAME_PARTICLES = set("al bin binti da de del den der di du la le van von".split())
+_NAME_WORD = re.compile(r"[^\W\d_]+(?:['’.\-][^\W\d_]+)*\.?")
 
 
 def read_txt(path: Path) -> list[str]:
@@ -115,20 +159,25 @@ def redact_phones(text: str) -> tuple[str, int]:
     return text, count
 
 
-def redact_entities(text: str, nlp, labels, allowlist) -> tuple[str, int]:
+def redact_entities(text: str, nlp, labels, allowlist, keep_words=frozenset()) -> tuple[str, int]:
     if not text.strip():
         return text, 0
     doc = nlp(text)
     count = 0
     redacted = text
     for ent in sorted(doc.ents, key=lambda e: e.start_char, reverse=True):
-        if ent.label_ in labels and ent.text.strip().lower() not in allowlist:
-            redacted = redacted[: ent.start_char] + f"[{ent.label_} REDACTED]" + redacted[ent.end_char :]
-            count += 1
+        if ent.label_ not in labels or ent.text.strip().lower() in allowlist:
+            continue
+        words = re.findall(r"\w+", ent.text.lower())
+        if words and all(word in keep_words for word in words):
+            continue
+        redacted = redacted[: ent.start_char] + f"[{ent.label_} REDACTED]" + redacted[ent.end_char :]
+        count += 1
     return redacted, count
 
 
-def redact_lines(lines, nlp, labels, allowlist, do_money, do_emails, do_phones):
+def redact_lines(lines, nlp, labels, allowlist, do_money, do_emails, do_phones,
+                 keep_words=frozenset()):
     audit = {"amounts": 0, "emails": 0, "phones": 0, "entities": 0}
     redacted_lines = []
     for line in lines:
@@ -142,10 +191,142 @@ def redact_lines(lines, nlp, labels, allowlist, do_money, do_emails, do_phones):
             line, n = redact_phones(line)
             audit["phones"] += n
         if labels:
-            line, n = redact_entities(line, nlp, labels, allowlist)
+            line, n = redact_entities(line, nlp, labels, allowlist, keep_words)
             audit["entities"] += n
         redacted_lines.append(line)
     return redacted_lines, audit
+
+
+def _people_lines(lines: list[str]) -> list[bool]:
+    """For each line, whether it is about people rather than requirements."""
+    return [
+        bool(ABOUT_PEOPLE.search(line) or (i and BARE_LABEL.search(lines[i - 1])))
+        for i, line in enumerate(lines)
+    ]
+
+
+def _redact_private(line: str, nlp, names: bool, keep_words=frozenset()) -> str:
+    """`line` without email addresses, phone numbers and, if `names`, people."""
+    (redacted,), _ = redact_lines(
+        [line], nlp, labels={"PERSON"} if names else set(), allowlist=set(),
+        do_money=False, do_emails=True, do_phones=True, keep_words=keep_words,
+    )
+    return redacted
+
+
+def redact_spec(lines: list[str], nlp) -> list[str]:
+    """A specification with email addresses and phone numbers removed, and
+    person names removed from the lines that are about people. On the other
+    lines spaCy's "people" are mostly products and standards ("Tekla",
+    "Eurocode"), so deleting one would delete a requirement."""
+    return [
+        _redact_private(line, nlp, names=about_people)
+        for line, about_people in zip(lines, _people_lines(lines))
+    ]
+
+
+def redact_proposal(lines: list[str], nlp, spec_text: str) -> list[str]:
+    """A proposal with person names, email addresses and phone numbers
+    removed. A "person" made only of words from the spec's requirement lines
+    is something the spec asks for, so it is kept, except on a line about
+    people."""
+    spec_lines = spec_text.splitlines()
+    spec_words = frozenset(
+        word
+        for line, about_people in zip(spec_lines, _people_lines(spec_lines))
+        if not about_people
+        for word in re.findall(r"\w+", line.lower())
+    )
+    return [
+        _redact_private(
+            line, nlp, names=True,
+            keep_words=frozenset() if about_people else spec_words,
+        )
+        for line, about_people in zip(lines, _people_lines(lines))
+    ]
+
+
+def _name_words(line: str) -> list[str]:
+    """The words of `line` if it could be a person's name, else []."""
+    line = re.sub(r"^\s*name\s*:", "", line, flags=re.IGNORECASE).strip()
+    # Keep what comes before the first separator: "Name | City", "Name, PMP".
+    first_part = re.split(r"[|,;•·:\[(]|\s[-–—]\s|\s{3,}", line)[0]
+    words = [w for w in first_part.split() if w.strip(".").lower() not in NAME_EXTRAS]
+    if not 1 <= len(words) <= 5:
+        return []
+    for word in words:
+        # Names are capitalised; this is what tells one from a short sentence.
+        capitalised = word[0].isupper() or word in NAME_PARTICLES
+        if not capitalised or not _NAME_WORD.fullmatch(word):
+            return []
+        if word.strip(".").lower() in NOT_NAME_WORDS:
+            return []
+    return words
+
+
+def find_candidate_name(lines: list[str], clues: str) -> list[str]:
+    """The words of the candidate's name, or [] if it can't be told. It is the
+    first line near the top that looks like a name AND shares a word with
+    `clues` (the file name and email addresses). The second test stops an
+    unusual headline from being removed all through the resume."""
+    clues = clues.lower()
+    letters_only = re.sub(r"[\W\d_]", "", clues)
+    top = [line for line in lines if line.strip()][:5]
+    for index, line in enumerate(top):
+        words = _name_words(line)
+        parts = [w.strip(".").lower() for w in words]
+        # The joined form catches names like "Li Na", whose parts are too short
+        # to mean anything on their own.
+        joined = "".join(parts)
+        matches = any(len(part) >= 3 and part in clues for part in parts)
+        if not matches and not (len(joined) >= 4 and joined in letters_only):
+            continue
+        # First name and surname are sometimes on separate lines.
+        following = _name_words(top[index + 1]) if index + 1 < len(top) else []
+        if len(words) == 1 and len(following) == 1:
+            words += following
+        return words
+    return []
+
+
+def redact_name(text: str, words: list[str]) -> str:
+    """Removes the full name, and each part of three letters or more, as
+    written, in Title Case or in CAPITALS. Shorter parts are left alone when
+    they appear by themselves: "K" or "Al" would also match ordinary text."""
+    if not words:
+        return text
+    parts = [w.rstrip(".") for w in words if w.lower() not in NAME_PARTICLES]
+    targets = [" ".join(words)] + [part for part in parts if len(part) >= 3]
+    variants = {v for t in targets for v in (t, t.title(), t.upper())}
+    # Longest first, so a full name is replaced in one piece.
+    pattern = "|".join(
+        r"\s+".join(map(re.escape, v.split()))
+        for v in sorted(variants, key=len, reverse=True)
+    )
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", "[NAME REDACTED]", text)
+
+
+def redact_resume(lines: list[str], filename: str) -> tuple[str, bool]:
+    """What resume screening sends to the model: the text without the
+    candidate's name, email addresses, phone numbers or profile links.
+    Returns (text, name_found).
+
+    Deliberately no spaCy here, unlike proposals. On resumes it removed
+    skills ("Java", "Tekla") as if they were people, and it missed many
+    Indian names while catching "John Smith"."""
+    emails = re.findall(EMAIL_PATTERN, "\n".join(lines))
+    clues = " ".join([filename] + [email.split("@")[0] for email in emails])
+
+    lines, _ = redact_lines(
+        lines, None, labels=set(), allowlist=set(),
+        do_money=False, do_emails=True, do_phones=True,
+    )
+    lines = [
+        re.sub(PROFILE_LINK_PATTERN, "[LINK REDACTED]", line, flags=re.IGNORECASE)
+        for line in lines
+    ]
+    name = find_candidate_name(lines, clues)
+    return redact_name("\n".join(lines), name), bool(name)
 
 
 def write_docx(lines: list[str], audit: dict, source_name: str, out_path: Path):

@@ -225,9 +225,18 @@ def save_config(updates: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
+# Matches the commas in 8,500,000 and in the Indian 85,00,000. A comma before
+# a single digit is left alone, since that isn't a thousands separator.
+_THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{2,3}(?!\d))")
+
+
+def drop_thousands_commas(text: str) -> str:
+    return _THOUSANDS_COMMA.sub("", text)
+
+
 def parse_number(value: str):
     """Pulls a float out of a 'X unit(s)' / 'unknown' style string."""
-    value = value.strip().lower()
+    value = drop_thousands_commas(value).strip().lower()
     if value == "unknown" or not value:
         return None
     num_match = re.search(r"\d+(?:\.\d+)?", value)
@@ -239,27 +248,53 @@ def parse_number(value: str):
         return None
 
 
+# The prompts ask for plain text, but models sometimes reply in Markdown.
+# Bold markers or heading hashes around a header would hide it, so one
+# section would run into the next.
+_MARKDOWN = re.compile(r"\*\*|^[ \t]*#{1,6}[ \t]+", re.MULTILINE)
+BULLET_CHARS = "-•* \t"
+
+
 def extract_section(analysis_text: str, label: str, section_labels) -> str:
-    """Returns the raw text of one section out of a response structured as
-    a series of "LABEL" or "LABEL:" headers. Tolerates the model dropping
-    the trailing colon on a header (observed in practice on longer
-    responses, where the model drifts from the requested format) and
-    stops at the next known header regardless of whether that one has a
-    colon either."""
+    """Returns the text of one section out of a response structured as
+    a series of "LABEL" or "LABEL:" headers, with Markdown bold and
+    headings removed. Tolerates the model dropping the trailing colon on a
+    header (observed in practice on longer responses, where the model
+    drifts from the requested format) and stops at the next known header
+    regardless of whether that one has a colon either."""
     other_labels = "|".join(re.escape(l) for l in section_labels if l != label)
     pattern = (
         rf"{re.escape(label)}:?[ \t]*\n?(.*?)"
         rf"(?:\n(?:{other_labels})\b|\Z)"
     )
-    match = re.search(pattern, analysis_text, re.DOTALL)
+    match = re.search(pattern, _MARKDOWN.sub("", analysis_text), re.DOTALL)
     return match.group(1).strip() if match else ""
+
+
+# "None", "N/A", "No gaps identified" and the like say that a section is empty.
+# The end or punctuation has to follow, so "None of the drawings" is kept.
+_NOTHING = re.compile(
+    r"(?:none|nil|n/a|no (?:significant |major )?(?:gaps|caveats))"
+    r"(?: (?:identified|found|noted))?"
+    r"(?:$|\s*[.,;:(]|\s+[-–—])",
+    re.IGNORECASE,
+)
+_EXCEPTION = re.compile(r"\b(?:but|however|except|although)\b", re.IGNORECASE)
+
+
+def _is_item(line: str) -> bool:
+    if not line:
+        return False
+    return not _NOTHING.match(line) or bool(_EXCEPTION.search(line))
 
 
 def extract_bullets(analysis_text: str, label: str, section_labels):
     """Returns one section's lines as a list of bullet strings, with
-    leading bullet markers/whitespace stripped and blank lines dropped."""
+    leading bullet markers/whitespace stripped, and blank lines and "None"
+    placeholders dropped."""
     section = extract_section(analysis_text, label, section_labels)
-    return [line.strip("-• \t") for line in section.splitlines() if line.strip("-• \t")]
+    lines = (line.strip(BULLET_CHARS) for line in section.splitlines())
+    return [line for line in lines if _is_item(line)]
 
 
 # The color theme itself (accent color, background, font) lives in
@@ -845,7 +880,17 @@ def render_kpi_row(cards: list) -> None:
         )
 
     grid_html = f'<div class="kpi-grid">{"".join(card_htmls)}</div>'
-    st.markdown(grid_html, unsafe_allow_html=True)
+    # Markdown ends an HTML block at a blank line and shows the indented lines
+    # after it as code, so the template's blank lines and indents have to go.
+    lines = (line.strip() for line in grid_html.splitlines())
+    st.markdown("\n".join(line for line in lines if line), unsafe_allow_html=True)
+
+
+def file_version(path: str):
+    """Changes when a file is edited or replaced. Pass it to a cached reader,
+    along with the path, so the cache doesn't serve the old text."""
+    info = os.stat(path)
+    return info.st_mtime_ns, info.st_size
 
 
 def list_pdf_names(folder_path, keywords=None):

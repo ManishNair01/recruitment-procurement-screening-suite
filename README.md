@@ -7,17 +7,51 @@ Two decision-support tools behind one app:
   gaps, caveats).
 - **TS ↔ Proposal Matching** — ranks vendor proposals against a matched
   technical spec, relative to each other (price, delivery timeline,
-  requirement coverage, key strengths, gaps, caveats). Strips person
-  names, phone numbers, and emails from the PDFs in memory before
-  anything is sent to the API. The delivery column shows "As per TS"
-  when a proposal gives no timeline of its own and just defers to the
-  spec's schedule, and "—" when none is stated at all.
+  requirement coverage, key strengths, gaps, caveats). The delivery
+  column shows "As per TS" when a proposal gives no timeline of its own
+  and just defers to the spec's schedule, and "—" when none is stated at
+  all.
 
 Both export their results table as CSV.
 
+## What is removed before sending
+
+Both tools edit the text in memory; your PDFs are never changed. Job
+descriptions are sent as written.
+
+| | Resumes | Specs | Proposals |
+|---|---|---|---|
+| Person names | The candidate's own, taken from the top of the resume | Only on sign-off and contact lines | Whatever spaCy reads as a person, unless the spec names it |
+| Email addresses and phone numbers | Removed | Removed | Removed |
+| LinkedIn and GitHub links | Removed | Kept | Kept |
+| Company names and money | Kept | Kept | Kept |
+
+**Why specs are treated differently.** spaCy reads products and standards
+such as Tekla, Navisworks and Eurocode as people, so removing names from
+every line deleted requirements. A sign-off or contact line is one with an
+honorific (`Mr.`, `Dr.`) or a label such as `Approved by:` or `Contact:`, or
+the line below a label that has nothing beside it. A name written anywhere
+else in a spec is sent as it is. A proposal can still lose a product that
+the spec never mentions.
+
+**Names spaCy misses are sent.** In specs and proposals it is still spaCy
+that recognises the name, and it misses many Indian ones: in testing it
+missed a common one after `Prepared by:`.
+
+**How the candidate's name is found.** A line near the top counts as the
+name only if it also matches the file name or an email address, so name
+each file after its candidate. If no name is found, the Notes column says
+so and the resume is sent with the name still in it. Resumes don't use
+spaCy: in testing it removed skills such as Java and Tekla as if they were
+people, and missed many Indian names.
+
+**Not removed from resumes:** other people's names (referees, managers),
+addresses, date of birth, gender, marital status, nationality and
+graduation years. This is not an anonymised or bias-tested screen.
+
 ## Setup
 
-1. Install dependencies:
+1. Install dependencies (the pinned versions were tested on Python 3.11):
    ```bash
    pip install -r requirements.txt
    python -m spacy download en_core_web_sm
@@ -50,6 +84,16 @@ Both export their results table as CSV.
    streamlit run app_batch_screen.py
    streamlit run app_ts_proposal_match.py
    ```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The model call is faked, so no API key or credit is needed. The spaCy
+model from step 1 above is.
 
 ## Building a standalone .exe (Windows)
 
@@ -139,7 +183,8 @@ Hover a tile for the full filename.
 | `app_screening_suite.py` | Combined entry point — sidebar picks which tool to show. |
 | `app_batch_screen.py` | Resume screening tool (also runs standalone). |
 | `app_ts_proposal_match.py` | TS ↔ proposal matching tool (also runs standalone). |
-| `redact.py` | Local PII redaction (names/emails/phones/orgs); also usable as a standalone CLI — see its own docstring. |
+| `redact.py` | Local PII redaction used by both tools; also usable as a standalone CLI — see its own docstring. |
+| `tests/` | Parser, redaction, file-loading and screen tests. |
 | `screening_utils.py` | Shared OpenRouter call, response-parsing helpers, and config.json load/save. |
 | `config.json` | Your saved folder paths and keywords (created/updated from the UI, not meant to be hand-edited). |
 | `run_frozen.py` | PyInstaller entry point — only used when building the `.exe`, not part of the normal `streamlit run` workflow. |
